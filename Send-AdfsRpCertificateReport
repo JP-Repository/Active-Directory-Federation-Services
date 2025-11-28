@@ -1,0 +1,191 @@
+<#
+.SYNOPSIS
+    Generate and email an AD FS Relying Party Trust certificate expiry report.
+
+.DESCRIPTION
+    This script collects all AD FS Relying Party Trusts and evaluates the 
+    status of their configured certificates (encryption and signature verification). 
+    It calculates expiry dates, identifies expired and soon-to-expire certificates, 
+    generates a searchable HTML dashboard, exports full results to CSV, and emails 
+    the report for operational visibility.
+
+.NOTES
+    Script Name    : Send-AdfsRpCertificateReport.ps1
+    Version        : 1.0
+    Author         : Jonathan Preetham
+    Approved By    : [Approver Name]
+    Date           : 2025-XX-XX
+    Purpose        : Automated AD FS Relying Party Certificate Health & Governance Report
+
+    This script supports:
+        - AD FS certificate governance and lifecycle management
+        - Operational monitoring to prevent SSO outages
+        - Automated reporting for audit/compliance teams
+        - Identification of RPTs missing certificates
+        - Exporting raw data for long-term tracking
+        - Centralized email alerts with HTML dashboards
+
+.PREREQUISITES
+    - AD FS PowerShell module must be installed
+    - PSWriteHTML module must be available
+    - Account running the script must have read access to AD FS configuration
+    - SMTP relay endpoint reachable from host running script
+    - Recommended to run via Task Scheduler on an AD FS server
+
+.PARAMETERS
+    DaysToWarn     : Number of days before expiry to consider a certificate "expiring soon"
+    OutputFolder   : Folder path where HTML and CSV reports will be stored
+    SmtpServer     : SMTP relay server used to send reports
+    From           : Sender email address
+    To             : Recipient email address(es)
+    Subject        : Email subject for the outgoing report
+
+.EXAMPLE
+    PS> .\Send-AdfsRpCertificateReport.ps1 -DaysToWarn 60 -To "identity.team@example.com"
+
+#>
+
+[CmdletBinding()]
+param(
+    [int]$DaysToWarn = 60,
+    [string]$OutputFolder = "C:\Temp\ADFSReports",
+    [string]$SmtpServer = "smtp.example.com",
+    [string]$From = "adfs-reporting@example.com",
+    [string[]]$To = "identity.team@example.com",
+    [string]$Subject = "AD FS Relying Party Certificate Expiry Report"
+)
+
+#Requires -Modules ADFS, PSWriteHTML
+
+Import-Module ADFS -ErrorAction Stop
+Import-Module PSWriteHTML -ErrorAction Stop
+
+$ErrorActionPreference = 'Stop'
+$DateStamp = (Get-Date).ToString('yyyyMMdd_HHmmss')
+$CsvPath   = Join-Path $OutputFolder "ADFS_RP_Certificate_Report_$DateStamp.csv"
+$HtmlPath  = Join-Path $OutputFolder "ADFS_RP_Certificate_Report_$DateStamp.html"
+
+# Create folder if not exist
+if (-not (Test-Path $OutputFolder)) {
+    New-Item -ItemType Directory -Path $OutputFolder -Force | Out-Null
+}
+
+# --- Helper Functions ---
+function Normalize-CertCollection($Candidate) {
+    if ($null -eq $Candidate) { return @() }
+    if ($Candidate -is [System.Array]) { return @($Candidate) }
+    return @($Candidate)
+}
+
+function Get-CertRow {
+    param(
+        [Parameter(Mandatory)] [object]$Rp,
+        [Parameter()] [System.Security.Cryptography.X509Certificates.X509Certificate2]$Cert,
+        [Parameter(Mandatory)] [ValidateSet('Encryption','SignatureVerification','None')] [string]$CertType
+    )
+    $Now = Get-Date
+    $Days = if ($Cert) { [int][Math]::Floor(($Cert.NotAfter - $Now).TotalDays) } else { $null }
+
+    [pscustomobject]@{
+        RelyingPartyName = $Rp.Name
+        Enabled          = $Rp.Enabled
+        CertType         = $CertType
+        CertSubject      = $Cert.Subject
+        CertIssuer       = $Cert.Issuer
+        CertThumbprint   = $Cert.Thumbprint
+        CertNotBefore    = $Cert.NotBefore
+        CertNotAfter     = $Cert.NotAfter
+        DaysToExpiry     = $Days
+        Expired          = if ($Cert) { $Cert.NotAfter -lt $Now } else { $false }
+    }
+}
+
+# --- Collect Data ---
+Write-Host "Collecting AD FS Relying Party Trust data..."
+$Rps = Get-AdfsRelyingPartyTrust
+$Results = @()
+
+foreach ($Rp in $Rps) {
+
+    $EncCerts = Normalize-CertCollection($Rp.EncryptionCertificate)
+    $SigCerts = Normalize-CertCollection($Rp.SignatureVerificationCertificates)
+
+    if ($EncCerts.Count -gt 0) {
+        foreach ($Cert in $EncCerts) {
+            $Results += Get-CertRow -Rp $Rp -Cert $Cert -CertType "Encryption"
+        }
+    }
+
+    if ($SigCerts.Count -gt 0) {
+        foreach ($Cert in $SigCerts) {
+            $Results += Get-CertRow -Rp $Rp -Cert $Cert -CertType "SignatureVerification"
+        }
+    }
+
+    if ($EncCerts.Count -eq 0 -and $SigCerts.Count -eq 0) {
+        $Results += Get-CertRow -Rp $Rp -Cert $null -CertType "None"
+    }
+}
+
+# --- Filter Results ---
+$Expiring = $Results | Where-Object {
+    $_.CertNotAfter -and $_.CertNotAfter -le (Get-Date).AddDays($DaysToWarn) -and $_.Expired -eq $false
+}
+$Expired  = $Results | Where-Object {
+    $_.Expired -eq $true
+}
+
+# --- Export CSV ---
+$Results | Export-Csv -Path $CsvPath -NoTypeInformation -Encoding UTF8
+
+# --- Generate HTML Report ---
+Write-Host "Building HTML report..."
+
+New-HTML -TitleText "AD FS RP Certificate Expiry Report" -Online {
+
+    New-HTMLSection -Title "Summary" {
+        New-HTMLPanel -Title "Summary Overview" -Content {
+            @"
+Total Relying Parties: $($Rps.Count)
+Total Certificates: $($Results.Count)
+Expired Certificates: $($Expired.Count)
+Expiring within $DaysToWarn days: $($Expiring.Count)
+"@
+        }
+    }
+
+    if ($Expired.Count -gt 0) {
+        New-HTMLSection -Title "Expired Certificates" -Collapsed {
+            New-HTMLTable -DataTable $Expired -HideFooter {
+                New-HTMLTableCondition -Name "DaysToExpiry" -ComparisonType number -Operator lt -Value 0 -BackgroundColor "LightCoral"
+            }
+        }
+    }
+
+    if ($Expiring.Count -gt 0) {
+        New-HTMLSection -Title "Expiring Soon (Next $DaysToWarn Days)" -Collapsed {
+            New-HTMLTable -DataTable $Expiring {
+                New-HTMLTableCondition -Name "DaysToExpiry" -ComparisonType number -Operator between -Value @(0, $DaysToWarn) -BackgroundColor "Khaki"
+            }
+        }
+    }
+
+    New-HTMLSection -Title "All Relying Party Certificates" -Collapsed {
+        New-HTMLTable -DataTable $Results {
+            New-HTMLTableCondition -Name "Expired" -ComparisonType string -Operator eq -Value "True" -BackgroundColor "Salmon"
+        }
+    }
+
+} | Out-File $HtmlPath -Encoding UTF8
+
+Write-Host "Report generated: $HtmlPath"
+
+# --- Send Email ---
+Write-Host "Sending report email..."
+$Body = Get-Content $HtmlPath -Raw
+
+Send-MailMessage -From $From -To $To -Subject $Subject -SmtpServer $SmtpServer `
+    -Body $Body -BodyAsHtml -Attachments $CsvPath
+
+Write-Host "Email sent successfully to $($To -join ', ')"
+Write-Host "Report saved at: $HtmlPath and $CsvPath"
